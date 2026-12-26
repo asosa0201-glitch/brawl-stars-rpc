@@ -1,0 +1,6 @@
+# your API key and player tag live here: never upload it
+config.json
+__pycache__/
+build/
+dist/
+*.spec
