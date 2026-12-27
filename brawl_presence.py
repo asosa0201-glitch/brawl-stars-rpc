@@ -154,6 +154,9 @@ class Tracker:
         return ("match", self.current, int(self.started))
 
 
+PLAYER_ICON = None  # link to your in-game profile picture
+
+
 def activity(state, icons):
     kind, m, start = state
     card = {
@@ -161,6 +164,8 @@ def activity(state, icons):
         "large_text": m["brawler"],
         "start": start,
     }
+    if OPTIONS.get("player_icon") and PLAYER_ICON:
+        card["large_image"] = PLAYER_ICON
     if OPTIONS["show_stats"]:
         tag = PLAYER_TAG.strip().lstrip("#").upper()
         card["buttons"] = [{"label": "See my Stats!", "url": STATS_URL.format(quote(tag))}]

@@ -79,6 +79,10 @@ def decode(video):
             for i in range(0, len(data) - size + 1, size)]
 
 
+# Brawlers that carry something tall are drawn a little larger, so they aren't tiny.
+BOOST = {"gus": 1.12}
+
+
 def outline(frames):
     """One box holding the brawler in every frame, or None."""
     boxes = [f.getchannel("A").point(lambda a: 255 if a > 24 else 0).getbbox() for f in frames]
@@ -104,7 +108,8 @@ def load(name, width, height):
             box = outline(frames)  # centre on what is left
         if not box:
             return None
-        scale = min(width / (box[2] - box[0]), height / (box[3] - box[1]))
+        tall = height * BOOST.get(simple(name), 1)
+        scale = min(width / (box[2] - box[0]), tall / (box[3] - box[1]))
         size = (max(1, round((box[2] - box[0]) * scale)), max(1, round((box[3] - box[1]) * scale)))
         return [f.crop(box).resize(size, Image.LANCZOS) for f in frames]
     except Exception as e:  # a missing or odd video just means the still picture

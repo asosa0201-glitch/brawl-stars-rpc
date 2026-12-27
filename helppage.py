@@ -8,6 +8,7 @@ from functools import lru_cache
 from PIL import Image, ImageDraw
 
 import ui
+import updates
 
 # title, what to do, web page, what the drawing shows: (address bar, rows, highlighted row)
 STEPS = [
@@ -65,6 +66,52 @@ NEXT = (1025, 564, 1115, 620)
 
 def pages(tab):
     return len(STEPS) if tab == "setup" else -(-len(FAQ) // PER_PAGE)
+
+
+def note_pages(update):
+    """(heading, lines) per page. A newer release, if there is one, comes first."""
+    pages = [(f"Version {version}", lines) for version, lines in updates.NOTES]
+    if update:
+        pages.insert(0, (f"New: version {update['version']}", update["notes"] or ["No notes."]))
+    return pages
+
+
+def note_buttons(page, total):
+    found = {"close": ((*ui.CLOSE[:3], ui.CLOSE[3] + 6), 20)}
+    if page > 0:
+        found["prev"] = ((*PREV[:3], PREV[3] + 5), 18)
+    if page < total - 1:
+        found["next"] = ((*NEXT[:3], NEXT[3] + 5), 18)
+    return found
+
+
+def render_notes(page, update=None):
+    pages = note_pages(update)
+    heading, lines = pages[page]
+    card = ui.backdrop()
+    ui.panel(card, BODY)
+    ui.close_button(card, ui.CLOSE)
+    ui.text(card, 60, 70, "Patch Notes", ui.font("lilita.woff", 56), ui.GOLD, "lm")
+    ui.text(card, 70, 172, heading, ui.font("lilita.woff", 44), ui.WHITE, "lm")
+    d = ImageDraw.Draw(card)
+    face = ui.font("sans-bold.ttf", 23)
+    y = 232
+    for line in lines:
+        rows = ui.wrap(d, line, face, 990)
+        if y + len(rows) * 32 > 552:
+            ui.text(card, 100, y, "... see GitHub for the rest", face, ui.SOFT, "lm", stroke=2)
+            break
+        d.ellipse((72, y - 6, 84, y + 6), fill=ui.GOLD, outline=ui.BLACK, width=2)
+        for row in rows:
+            ui.text(card, 100, y, row, face, ui.WHITE, "lm", stroke=2)
+            y += 32
+        y += 14
+    if page > 0:
+        button(card, PREV, "<", size=44)
+    if page < len(pages) - 1:
+        button(card, NEXT, ">", size=44)
+    ui.text(card, 586, 594, f"{page + 1} / {len(pages)}", ui.font("lilita.woff", 30), ui.SOFT)
+    return ui.border(card)
 
 
 def buttons(tab, page, shot=0):

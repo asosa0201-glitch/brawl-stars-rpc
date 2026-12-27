@@ -4,6 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 import sys
 
+import updates
 from PIL import ImageOps, Image, ImageDraw, ImageFilter, ImageFont
 
 ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "assets"
@@ -38,6 +39,9 @@ HELP = (606, 318, 668, 386)                  # the "?" beside the player tag
 PIN_SWITCH = (724, 16, 1042, 124)            # "Swap Pin to Brawler Animation"
 PIN_PILL = (950, 52, 1030, 96)
 BRAWLER = SHOWCASE
+UPDATE = (522, 320, 584, 382)                # the arrow beside the "?"
+NOTES_BUTTON = (612, 48, 674, 112)           # the clipboard, top corner of the form
+ICON_PILL = (592, 547, 672, 591)             # player icon instead of brawler portrait
 BOXES = {"api_key": (58, 134, 672, 186),
          "player_tag": (58, 284, 422, 336)}
 SWITCHES = [("autostart", "Start with Windows", (744, 484, 1124, 528)),
@@ -195,6 +199,7 @@ def border(card):
         d.text((x, NOTICE_Y), value, font=font("sans-bold.ttf", 13), anchor=anchor,
                fill=color, stroke_width=2, stroke_fill=BLACK)
     d.line((split, NOTICE_Y + 9, right - 4, NOTICE_Y + 9), fill=LINK_BLUE, width=1)
+    text(card, 18, 20, "v" + updates.VERSION, font("lilita.woff", 16), WHITE, "lm", stroke=2, drop=False)
     return card
 
 
@@ -208,7 +213,8 @@ def buttons(screen):
                 "gear": ((x1, y1, x2, y2 + 6), 20),
                 "hide": ((left, top, right, bottom + 6), 20)}
     x1, y1, x2, y2 = CLOSE
-    found = {"close": ((x1, y1, x2, y2 + 6), 20), "help": (HELP, 14), "pin_animation": (PIN_PILL, 22)}
+    found = {"close": ((x1, y1, x2, y2 + 6), 20), "help": (HELP, 14), "pin_animation": (PIN_PILL, 22),
+             "notes": (NOTES_BUTTON, 14), "player_icon": (ICON_PILL, 22)}
     for setting, _, (_, top, right, bottom) in SWITCHES:
         cy = (top + bottom) // 2
         found[setting] = ((right - 74, cy - 20, right, cy + 20), 20)
@@ -350,7 +356,19 @@ def settings_base():
     return card
 
 
-def render_settings(message="", good=False, name=None, color=WHITE, icon=None, brawler=None, switches=None, moving=False):
+def update_button(card, available):
+    """A green arrow when there is something new, grey when there isn't."""
+    top, bottom = ((126, 232, 70), (40, 150, 36)) if available else ((150, 160, 186), (90, 98, 124))
+    panel(card, UPDATE, top, bottom, radius=16, lip=4)
+    x, y = (UPDATE[0] + UPDATE[2]) / 2, (UPDATE[1] + UPDATE[3]) / 2
+    arrow = [(x, y - 19), (x + 18, y), (x + 8, y), (x + 8, y + 17), (x - 8, y + 17), (x - 8, y), (x - 18, y)]
+    d = ImageDraw.Draw(card)
+    d.line(arrow + arrow[:2], fill=BLACK, width=7, joint="curve")
+    d.polygon(arrow, fill=WHITE if available else (206, 212, 228))
+
+
+def render_settings(message="", good=False, name=None, color=WHITE, icon=None, brawler=None, switches=None, moving=False,
+                    update=False):
     card = settings_base().copy()
     d = ImageDraw.Draw(card)
 
@@ -359,6 +377,12 @@ def render_settings(message="", good=False, name=None, color=WHITE, icon=None, b
         put(card, asset("help.png"), *mid, HELP[2] - HELP[0], HELP[3] - HELP[1])
     else:
         text(card, *mid, "?", font("lilita.woff", 78), stroke=6)
+    update_button(card, update)
+    put(card, asset("notes.png"), (NOTES_BUTTON[0] + NOTES_BUTTON[2]) / 2,
+        (NOTES_BUTTON[1] + NOTES_BUTTON[3]) / 2, 54, 60)
+    for i, line in enumerate(("Use Player Icon", "instead of", "Brawler Portrait")):
+        text(card, 502, 544 + i * 25, line, font("lilita.woff", 21), stroke=2)
+    switch(card, ICON_PILL, bool((switches or {}).get("player_icon")))
     for i, line in enumerate(("Swap Pin to", "Brawler", "Animation")):
         text(card, 832, 38 + i * 33, line, font("lilita.woff", 29))
     switch(card, PIN_PILL, bool((switches or {}).get("pin_animation")))
@@ -380,9 +404,9 @@ def render_settings(message="", good=False, name=None, color=WHITE, icon=None, b
     if name:
         if message:
             text(card, left, py + 36, message, fit(d, message, 34, room), GREEN if good else (255, 120, 108), "lm")
-        text(card, left, py + 102, name, fit(d, name, 70, room), color, "lm")
+        text(card, left, py + 102, name, fit(d, name, 70, 172), color, "lm")  # leaves space for the switch
     elif message:
-        text(card, left, py + side / 2, message, fit(d, message, 42, room),
+        text(card, left, py + 36, message, fit(d, message, 36, room),
              GREEN if good else (255, 120, 108), "lm")
 
     for setting, label, (bx1, by1, bx2, by2) in SWITCHES:

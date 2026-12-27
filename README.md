@@ -10,6 +10,12 @@ Brawl Stars only reports finished matches, so the status shows your most recent 
 3. Windows may warn you about downloaded `.bat` files. Only continue if you trust where you got it.
 4. Open **Brawl Stars RPC** from your desktop.
 
+## Updating
+- **From 1.0:** download the new **Brawl Stars RPC Full Setup.bat** from [Releases](../../releases), close the app, and double-click the file. Your settings are kept.
+- **From 1.1 on:** click the update button next to the **?** in Settings when it turns green.
+
+See the [patch notes](CHANGELOG.md) for what changed.
+
 ## Set up
 You need:
 - The Discord desktop app, open

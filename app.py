@@ -13,6 +13,7 @@ import time
 import traceback
 import webbrowser
 import tkinter as tk
+from tkinter import messagebox
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
@@ -27,6 +28,7 @@ import helppage
 import idle
 import startup
 import tray
+import updates
 import ui
 
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
@@ -161,11 +163,34 @@ def explain(error):
     return "Can't reach Brawl Stars. Retrying..."
 
 
+ICON_COOLDOWN = 15  # seconds between flips of the player icon switch
+nudge = threading.Event()  # a setting changed: redo the Discord status now
+
+
+def player_icon():
+    """The link to the player's current in-game profile picture."""
+    try:
+        number = fetch_profile(core.API_KEY, core.PLAYER_TAG)["icon"]["id"]
+        return ICON.format(number)
+    except (requests.RequestException, ValueError, KeyError) as e:
+        print("Could not read the profile icon:", e)
+        return core.PLAYER_ICON
+
+
+def pause(stop, seconds):
+    """Wait, but wake at once when switched off or a setting changes."""
+    end = time.time() + seconds
+    while time.time() < end and not stop.is_set() and not nudge.is_set():
+        stop.wait(0.1)
+    nudge.clear()
+
+
 def worker(cfg, stop, out):
     """Runs in the background while the switch is on."""
     asyncio.set_event_loop(asyncio.new_event_loop())
     core.API_KEY, core.PLAYER_TAG = cfg["api_key"], cfg["player_tag"]
     core.LOG_FILE = CONFIG.parent / "battlelog.json"
+    core.PLAYER_ICON = None
     rpc = None
     try:
         icons = core.load_mode_icons()
@@ -188,6 +213,9 @@ def worker(cfg, stop, out):
                         problem = None
                     except (requests.RequestException, ValueError) as e:
                         problem = explain(e)
+                    core.PLAYER_ICON = None  # it may have been changed in the game
+                if core.OPTIONS.get("player_icon") and not core.PLAYER_ICON:
+                    core.PLAYER_ICON = player_icon()
                 state = tracker.step(now)
                 card = core.activity(state, icons) if state else None
                 if card != shown:
@@ -207,7 +235,7 @@ def worker(cfg, stop, out):
                     out.put(("status", ("Showing your latest match!", False)))
                 else:
                     out.put(("status", (WAITING, False)))
-                stop.wait(5)
+                pause(stop, 5)
             except Exception as e:  # usually Discord being closed
                 print("Discord error:", repr(e))
                 rpc = None
@@ -230,13 +258,17 @@ class Animator:
     while you are in another window, or the app is minimised.
     """
 
-    TICK = 40  # milliseconds, 25 frames a second
+    TICK = 16  # milliseconds, about 60 frames a second
 
     def __init__(self, root, canvas, scale):
         self.root, self.canvas, self.scale = root, canvas, scale
         self.sprites, self.hover, self.spin = {}, None, 0
         self.background, self.buttons, self.pops = None, {}, {}
         self.last_hover, self.hopped, self.clock = None, 0, 0.0
+        self.before = time.perf_counter()
+        if os.name == "nt":  # otherwise Windows rounds short waits up unevenly
+            import ctypes
+            ctypes.windll.winmm.timeBeginPeriod(1)
         self.tick()
 
     def frames(self, name, picture, width, height):
@@ -247,7 +279,7 @@ class Animator:
             side = math.ceil(math.hypot(*big.size))
             square = Image.new("RGBA", (side, side), (0, 0, 0, 0))
             square.paste(big, ((side - big.width) // 2, (side - big.height) // 2))
-            angles = range(0, -360, -10) if name == "gear" else range(-7, 8)
+            angles = range(0, -360, -3) if name == "gear" else range(-7, 8)
             turned = [square.rotate(a, Image.BICUBIC) for a in angles]
         else:
             turned = [big]
@@ -271,31 +303,43 @@ class Animator:
             self.sprites[name] = {"source": picture, "item": item, "frames": frames,
                                   "home": (x, y), "last": None, "video": isinstance(picture, list)}
 
+    STEPS = 12          # sizes between resting and fully grown
+    GROW = 0.14         # seconds to get there
+
     def pop_frames(self, name):
-        """The button cut out of the picture, at five sizes up to 10% bigger."""
+        """The button cut out of the picture, at a run of sizes up to 9% bigger."""
         (x1, y1, x2, y2), radius = self.buttons[name]
         cut = self.background.crop((x1, y1, x2, y2))
         cut.putalpha(ui.rounded(cut.size, radius))
-        sizes = [(1 + 0.02 * step) * self.scale for step in range(1, 6)]
-        return [ImageTk.PhotoImage(cut.resize((round(cut.width * s), round(cut.height * s)), Image.LANCZOS))
-                for s in sizes]
+        width, height = round(cut.width * self.scale), round(cut.height * self.scale)
+        frames = []
+        for step in range(1, self.STEPS + 1):
+            grow = 0.09 * step / self.STEPS
+            # even amounts, so the middle never shifts by a pixel from one size to the next
+            size = (width + 2 * round(width * grow / 2), height + 2 * round(height * grow / 2))
+            frames.append(ImageTk.PhotoImage(cut.resize(size, Image.BICUBIC)))
+        return frames
 
-    def pop(self):
+    def pop(self, passed):
         if self.hover in self.buttons and self.hover not in self.pops:
             (x1, y1, x2, y2), _ = self.buttons[self.hover]
-            item = self.canvas.create_image((x1 + x2) / 2 * self.scale, (y1 + y2) / 2 * self.scale)
-            self.pops[self.hover] = {"item": item, "step": 0, "source": None, "last": None}
+            item = self.canvas.create_image(round((x1 + x2) / 2 * self.scale), round((y1 + y2) / 2 * self.scale))
+            self.pops[self.hover] = {"item": item, "amount": 0.0, "source": None, "last": None}
         for name, pop in list(self.pops.items()):
             if name in self.buttons:
-                pop["step"] = min(5, pop["step"] + 2) if name == self.hover else pop["step"] - 1
-            if name not in self.buttons or pop["step"] <= 0:
+                change = passed / self.GROW
+                pop["amount"] = min(1.0, pop["amount"] + change) if name == self.hover \
+                    else pop["amount"] - change
+            if name not in self.buttons or pop["amount"] <= 0:
                 self.canvas.delete(self.pops.pop(name)["item"])
                 continue
             if pop["source"] is not self.background:  # the screen was redrawn
                 pop["source"], pop["frames"], pop["last"] = self.background, self.pop_frames(name), None
-            if pop["step"] != pop["last"]:
-                self.canvas.itemconfig(pop["item"], image=pop["frames"][pop["step"] - 1])
-                pop["last"] = pop["step"]
+            eased = pop["amount"] * pop["amount"] * (3 - 2 * pop["amount"])  # gentle start and stop
+            step = max(0, round(eased * self.STEPS) - 1)
+            if step != pop["last"]:
+                self.canvas.itemconfig(pop["item"], image=pop["frames"][step])
+                pop["last"] = step
         if "gear" in self.sprites:  # keep the gear on top of its button
             self.canvas.tag_raise(self.sprites["gear"]["item"])
 
@@ -314,20 +358,25 @@ class Animator:
             self.rest()
             self.root.after(250, self.tick)  # only checking for your return
             return
-        self.clock += self.TICK / 1000  # stands still while paused
+        started = time.perf_counter()
+        passed = min(0.05, started - self.before)  # by the clock, so a slow moment can't slow it down
+        self.before = started
+        self.clock += passed  # stands still while paused
         now = self.clock
         if self.hover != self.last_hover:
             if self.hover == "brawler":
                 self.hopped = now
             self.last_hover = self.hover
-        self.pop()
+        self.pop(passed)
         if self.hover == "gear" or self.spin:  # spin on hover, then finish the turn
-            self.spin = (self.spin + 1) % 36
+            self.spin += 250 * passed  # degrees
+            if self.spin >= 360:
+                self.spin = self.spin % 360 if self.hover == "gear" else 0
         for name, sprite in self.sprites.items():
             x, y = sprite["home"]
             frame = 0
             if name == "gear":
-                frame = self.spin
+                frame = int(self.spin / 3) % len(sprite["frames"])
             elif name == "mode":  # a slow wiggle
                 frame = 7 + round(7 * math.sin(now * 2.2))
             elif sprite["video"]:  # play the loop, feet on the ground
@@ -342,7 +391,8 @@ class Animator:
                 self.canvas.coords(sprite["item"], x, y)
                 self.canvas.itemconfig(sprite["item"], image=sprite["frames"][frame])
                 sprite["last"] = state
-        self.root.after(self.TICK, self.tick)
+        spent = (time.perf_counter() - started) * 1000
+        self.root.after(max(1, round(self.TICK - spent)), self.tick)
 
 
 class App:
@@ -384,6 +434,10 @@ class App:
         self.remove_border()
         for option in core.OPTIONS:  # both are on unless switched off
             core.OPTIONS[option] = self.cfg.get(option, True)
+        core.OPTIONS["player_icon"] = self.cfg.get("player_icon", False)  # off until chosen
+        self.update_info, self.update_state, self.checked = None, None, 0
+        self.releases, self.tip, self.notes_page = queue.Queue(), [], 0
+        self.icon_locked, self.count, self.counting = 0, None, False  # the switch's cooldown
         self.screen, self.profile, self.owned = "main", {}, []
         self.entries, self.windows, self.seq, self.pending = {}, [], 0, None
         self.found = queue.Queue()
@@ -391,6 +445,7 @@ class App:
         self.help_tab, self.help_page, self.help_shot = "setup", 0, 0
         self.draw()
         threading.Thread(target=find_username, daemon=True, args=(APP_ID, self.out)).start()
+        self.check_updates()
         self.poll()
         self.obey()
         if self.cfg.get("autostart"):
@@ -442,8 +497,93 @@ class App:
             self.root.geometry(f"+{event.x_root - x}+{event.y_root - y}")
 
     def move(self, event):
-        self.animator.hover = self.hit(event)
-        self.canvas.config(cursor="hand2" if self.animator.hover else "")
+        target = self.animator.hover = self.hit(event)
+        live = target and not (target == "update" and not self.update_info)
+        self.canvas.config(cursor="hand2" if live else "")
+        self.tooltip(target)
+
+    def tooltip(self, target):
+        """The note under the update arrow."""
+        for item in self.tip:
+            self.canvas.delete(item)
+        self.tip = []
+        if target != "update" or self.screen != "settings":
+            return
+        if self.update_state:
+            note = self.update_state
+        elif self.update_info:
+            note = f"Version {self.update_info['version']} is ready. Click to update."
+        else:
+            note = "No update is currently available. Check back soon."
+        x, y = (ui.UPDATE[0] + ui.UPDATE[2]) / 2 * self.scale, (ui.UPDATE[3] + 14) * self.scale
+        words = self.canvas.create_text(x, y, text=note, anchor="n", fill="#ffffff",
+                                        font=("Arial", -max(12, round(17 * self.scale)), "bold"))
+        x1, y1, x2, y2 = self.canvas.bbox(words)
+        back = self.canvas.create_rectangle(x1 - 10, y1 - 5, x2 + 10, y2 + 5, fill="#0e101e",
+                                            outline="#50c6f0", width=2)
+        self.canvas.tag_raise(words, back)
+        self.tip = [back, words]
+
+    def icon_wait(self):
+        """Whole seconds until the player icon switch can be flipped again."""
+        return max(0, math.ceil(self.icon_locked - time.monotonic()))
+
+    def countdown(self):
+        """The seconds left, written under the player icon switch."""
+        if self.count:
+            self.canvas.delete(self.count[0])
+            self.count = None
+        left = self.icon_wait()
+        if not left or self.screen != "settings":
+            return
+        label = Image.new("RGBA", (150, 34))
+        ui.text(label, 75, 17, f"Wait {left}s", ui.font("lilita.woff", 22), ui.GOLD, stroke=2)
+        k = self.scale
+        photo = ImageTk.PhotoImage(label.resize((round(150 * k), round(34 * k)), Image.LANCZOS))
+        x1, _, x2, bottom = ui.ICON_PILL
+        item = self.canvas.create_image((x1 + x2) / 2 * k, (bottom + 19) * k, image=photo)
+        self.count = item, photo  # the picture is lost unless it is held on to
+
+    def count_down(self):
+        self.counting = self.icon_wait() > 0
+        if self.counting:
+            self.countdown()
+            self.root.after(200, self.count_down)
+        elif self.screen == "settings":
+            self.draw()  # the switch can be used again
+
+    def check_updates(self):
+        """Ask GitHub now and then, in the background."""
+        if time.time() - self.checked < 900:
+            return
+        self.checked = time.time()
+
+        def ask():
+            try:
+                self.releases.put(("info", updates.check()))
+            except (requests.RequestException, ValueError, KeyError) as e:
+                print("Could not check for updates:", e)
+                self.releases.put(("offline", None))
+        threading.Thread(target=ask, daemon=True).start()
+
+    def start_update(self):
+        info = self.update_info
+        if not info or self.update_state == "Downloading the update...":
+            return
+        if not messagebox.askyesno("Update Brawl Stars RPC",
+                                   f"Install version {info['version']} now?\nThe app will close and reopen.",
+                                   parent=self.root):
+            return
+        self.update_state = "Downloading the update..."
+        self.tooltip("update")
+
+        def fetch():
+            try:
+                self.releases.put(("file", updates.download(info)))
+            except (requests.RequestException, ValueError, OSError) as e:
+                print("Update failed:", e)
+                self.releases.put(("failed", None))
+        threading.Thread(target=fetch, daemon=True).start()
 
     def obey(self):
         """Act on clicks from the tray icon, or from opening the app a second time."""
@@ -468,7 +608,7 @@ class App:
 
     def hide(self):
         """The X button: keep running, out of the way."""
-        if self.screen == "help":
+        if self.screen in ("help", "notes"):
             self.close_help()
         if self.screen == "settings":
             self.close_settings()
@@ -480,21 +620,32 @@ class App:
 
     def draw(self):
         buttons = None
+        self.tooltip(None)
         if self.screen == "main":
             frame = ui.render(**self.view, moving=True)
             moving = ui.icons("main", self.pin_video() or self.view.get("portrait"), self.view.get("icon"))
         elif self.screen == "help":
             frame, moving = helppage.render(self.help_tab, self.help_page, self.help_shot), {}
             buttons = helppage.buttons(self.help_tab, self.help_page, self.help_shot)
+        elif self.screen == "notes":
+            frame, moving = helppage.render_notes(self.notes_page, self.update_info), {}
+            buttons = helppage.note_buttons(self.notes_page, len(helppage.note_pages(self.update_info)))
         else:
             switches = {"autostart": self.cfg.get("autostart"),
                         "pin_animation": self.cfg.get("pin_animation"), **core.OPTIONS}
             still = {k: v for k, v in self.profile.items() if k != "video"}
-            frame = ui.render_settings(**still, switches=switches, moving=True)
+            frame = ui.render_settings(**still, switches=switches, moving=True,
+                                       update=bool(self.update_info))
+            buttons = ui.buttons("settings")
+            if self.update_info:
+                buttons["update"] = (ui.UPDATE, 16)
+            if self.icon_wait():
+                del buttons["player_icon"]  # no hover pop while it is locked
             moving = ui.icons("settings", brawler=self.profile.get("video") or self.profile.get("brawler"))
         self.photo = ImageTk.PhotoImage(frame.resize(self.size, Image.LANCZOS))
         self.canvas.itemconfig(self.item, image=self.photo)
         self.animator.show(moving, frame, buttons or ui.buttons(self.screen))
+        self.countdown()
 
     def pin_video(self):
         """The match brawler's idle animation, if that setting is on and it's ready."""
@@ -523,8 +674,12 @@ class App:
         elif self.screen == "help":
             areas = [(name, box) for name, (box, _) in
                      helppage.buttons(self.help_tab, self.help_page, self.help_shot).items()]
+        elif self.screen == "notes":
+            total = len(helppage.note_pages(self.update_info))
+            areas = [(name, box) for name, (box, _) in helppage.note_buttons(self.notes_page, total).items()]
         else:
             areas = (("close", ui.CLOSE), ("help", ui.HELP), ("pin_animation", ui.PIN_SWITCH),
+                     ("update", ui.UPDATE), ("notes", ui.NOTES_BUTTON), ("player_icon", ui.ICON_PILL),
                      *((setting, box) for setting, _, box in ui.SWITCHES)) + ((("brawler", ui.BRAWLER),) if self.owned else ())
         areas = (("policy", ui.policy_box()), *areas)  # on every screen
         for name, (x1, y1, x2, y2) in areas:
@@ -547,6 +702,16 @@ class App:
             self.open_settings()
         elif self.screen == "help":
             self.help_click(target)
+        elif self.screen == "notes":
+            if target == "close":
+                self.close_help()
+            else:
+                self.notes_page += 1 if target == "next" else -1
+                self.draw()
+        elif target == "update":
+            self.start_update()
+        elif target == "notes":
+            self.open_help("notes")
         elif target == "help":
             self.open_help()
         elif target == "pin_animation":
@@ -555,9 +720,17 @@ class App:
             self.draw()
         elif target == "close":
             self.close_settings()
+        elif target == "player_icon" and self.icon_wait():
+            return
         elif target in core.OPTIONS:
             core.OPTIONS[target] = self.cfg[target] = not core.OPTIONS[target]
-            save_config(self.cfg)  # applies within a few seconds, even while on
+            save_config(self.cfg)
+            nudge.set()  # redo the Discord status now, if it is on
+            if target == "player_icon":
+                self.icon_locked = time.monotonic() + ICON_COOLDOWN
+                if not self.counting:
+                    self.counting = True
+                    self.root.after(200, self.count_down)
             self.draw()
         elif target == "autostart":
             enabled = not self.cfg.get("autostart")
@@ -604,6 +777,22 @@ class App:
                 self.videos[name] = frames
                 if self.screen == "main":
                     self.draw()
+        while not self.releases.empty():
+            kind, value = self.releases.get()
+            if kind == "info":
+                self.update_info, self.update_state = value, None
+                if self.screen == "settings":
+                    self.draw()
+            elif kind == "offline":
+                self.checked, self.update_state = 0, None  # try again next time
+                if not self.update_info:
+                    self.update_state = "Couldn't check for updates. Are you online?"
+            elif kind == "failed":
+                self.update_state = "The update didn't download. Try again later."
+            elif kind == "file":
+                updates.run(value)
+                self.quit()
+                return
         while not self.found.empty():
             _, (seq, profile, owned) = self.found.get()
             if seq == self.seq:  # ignore answers to older lookups
@@ -617,6 +806,7 @@ class App:
         self.make_entries()
         self.draw()
         self.lookup()
+        self.check_updates()
 
     def make_entries(self):
         for key in FIELDS:
@@ -641,11 +831,12 @@ class App:
             entry.destroy()
         self.entries, self.windows = {}, []
 
-    def open_help(self):
+    def open_help(self, screen="help"):
         self.read_entries()
         save_config(self.cfg)
         self.remove_entries()
-        self.screen, self.help_tab, self.help_page = "help", "setup", 0
+        self.screen, self.help_tab, self.help_page = screen, "setup", 0
+        self.help_shot, self.notes_page = 0, 0
         self.draw()
 
     def close_help(self):
@@ -725,7 +916,7 @@ class App:
             threading.Thread(target=find_username, daemon=True, args=(APP_ID, self.out)).start()
 
     def quit(self):
-        if self.screen == "help":
+        if self.screen in ("help", "notes"):
             self.close_help()
         if self.screen == "settings":
             self.close_settings()
@@ -777,5 +968,4 @@ if __name__ == "__main__":
         print(report)
         CONFIG.parent.mkdir(parents=True, exist_ok=True)
         (CONFIG.parent / "error.log").write_text(report, encoding="utf-8")
-        from tkinter import messagebox
         messagebox.showerror("Brawl Stars RPC could not start", report[-1500:])
