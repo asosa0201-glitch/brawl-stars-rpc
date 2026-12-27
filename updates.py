@@ -8,7 +8,7 @@ from pathlib import Path
 import requests
 
 VERSION = "1.1"
-REPO = "asosa0201-glitch/brawl-stars-rpc"
+REPO = "Voix2007/brawl-stars-rpc"
 
 # Newest first. Add a new entry here for every release.
 NOTES = [

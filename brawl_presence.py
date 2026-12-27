@@ -10,7 +10,7 @@ import modes
 
 # Discord can't show a file from your PC, so these use uploaded art asset names.
 # The black-background portraits live in a GitHub repository as icon_0.png, ...
-PORTRAITS_URL = "https://raw.githubusercontent.com/asosa0201-glitch/brawl-portraits/main/icon_{}.png"
+PORTRAITS_URL = "https://raw.githubusercontent.com/Voix2007/brawl-portraits/main/icon_{}.png"
 _portraits = {}  # number: (when checked, link)
 # Switched from the app's settings screen.
 OPTIONS = {"show_stats": True, "show_result": True}
